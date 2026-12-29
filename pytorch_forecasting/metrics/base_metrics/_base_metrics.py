@@ -538,12 +538,15 @@ class MultiLoss(LightningMetric):
                 raise e
 
 
-class CompositeMetric(LightningMetric):
+class CompositeMetric(Metric):
     """
     Metric that combines multiple metrics.
 
     Metric does not have to be called explicitly but is automatically created when adding and multiplying metrics
     with each other.
+
+    If used as loss of a model, the first metric determines how the network output is rescaled and converted
+    to predictions and quantiles.
 
     Example:
 
@@ -580,7 +583,12 @@ class CompositeMetric(LightningMetric):
         self._metrics = list(metrics)
         self._weights = list(weights)
 
-        super().__init__()
+        quantiles = getattr(self._metrics[0], "quantiles", None) if metrics else None
+        names = [getattr(m, "name", type(m).__name__) for m in self._metrics]
+        name = " + ".join(
+            f"{w:.3g} * {n}" if w != 1.0 else n for w, n in zip(self._weights, names)
+        )
+        super().__init__(name=name, quantiles=quantiles)
 
     def __repr__(self):
         name = " + ".join(
@@ -669,6 +677,29 @@ class CompositeMetric(LightningMetric):
     def persistent(self, mode: bool = False) -> None:
         for metric in self._metrics:
             metric.persistent(mode=mode)
+
+    def rescale_parameters(
+        self,
+        parameters: torch.Tensor,
+        target_scale: torch.Tensor,
+        encoder: BaseEstimator,
+    ) -> torch.Tensor:
+        """
+        Rescale normalized parameters into the scale required for the output.
+
+        Will use first metric in ``metrics`` attribute to calculate result.
+
+        Args:
+            parameters (torch.Tensor): normalized parameters (indexed by last dimension)
+            target_scale (torch.Tensor): scale of parameters (n_batch_samples x (center, scale))
+            encoder (BaseEstimator): original encoder that normalized the target in the first place
+
+        Returns:
+            torch.Tensor: parameters in real/not normalized space
+        """  # noqa: E501
+        return self._metrics[0].rescale_parameters(
+            parameters, target_scale=target_scale, encoder=encoder
+        )
 
     def to_prediction(self, y_pred: torch.Tensor, **kwargs) -> torch.Tensor:
         """

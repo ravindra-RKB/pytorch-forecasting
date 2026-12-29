@@ -47,7 +47,7 @@ from pytorch_forecasting.metrics import (
     QuantileLoss,
     coerce_to_pytorch_forecasting_metric,
 )
-from pytorch_forecasting.metrics.base_metrics import Metric
+from pytorch_forecasting.metrics.base_metrics import CompositeMetric, Metric
 from pytorch_forecasting.models.nn.embeddings import MultiEmbedding
 from pytorch_forecasting.utils import (
     InitialParameterRepresenterMixIn,
@@ -673,7 +673,10 @@ class BaseModel(InitialParameterRepresenterMixIn, LightningModule, TupleOutputMi
 
         # infer output size
         def get_output_size(normalizer, loss):
-            if isinstance(loss, QuantileLoss):
+            if isinstance(loss, CompositeMetric) and len(loss._metrics) > 0:
+                # first metric converts the network output to predictions
+                return get_output_size(normalizer, loss._metrics[0])
+            elif isinstance(loss, QuantileLoss):
                 return len(loss.quantiles)
             elif isinstance(normalizer, NaNLabelEncoder):
                 return len(normalizer.classes_)
@@ -919,7 +922,7 @@ class BaseModel(InitialParameterRepresenterMixIn, LightningModule, TupleOutputMi
             # for smoothness of loss function
             monotinicity_loss = 10 * torch.pow(monotinicity_loss, 2)
             if not self.predicting:
-                if isinstance(self.loss, MASE | MultiLoss):
+                if isinstance(self.loss, MASE | MultiLoss | CompositeMetric):
                     loss = self.loss(
                         prediction,
                         y,
@@ -938,7 +941,7 @@ class BaseModel(InitialParameterRepresenterMixIn, LightningModule, TupleOutputMi
             # calculate loss
             prediction = out["prediction"]
             if not self.predicting:
-                if isinstance(self.loss, MASE | MultiLoss):
+                if isinstance(self.loss, MASE | MultiLoss | CompositeMetric):
                     mase_kwargs = dict(
                         encoder_target=x["encoder_target"],
                         encoder_lengths=x["encoder_lengths"],

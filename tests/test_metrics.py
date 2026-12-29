@@ -2,6 +2,9 @@ from functools import wraps
 import itertools
 from unittest.mock import MagicMock, PropertyMock, patch
 
+import lightning.pytorch as pl
+import numpy as np
+import pandas as pd
 import pytest
 from skbase.utils.dependencies import _check_soft_dependencies
 import torch
@@ -12,6 +15,8 @@ from pytorch_forecasting.data import NaNLabelEncoder
 from pytorch_forecasting.data.encoders import TorchNormalizer
 from pytorch_forecasting.metrics import (
     MAE,
+    MASE,
+    RMSE,
     SMAPE,
     BetaDistributionLoss,
     ImplicitQuantileNetworkDistributionLoss,
@@ -35,8 +40,9 @@ def test_composite_metric():
         combined_metric, CompositeMetric
     ), "combined metric should be composite metric"
 
-    # test repr()
+    # test repr() and name
     repr(combined_metric)
+    assert combined_metric.name == "0.3 * SMAPE + 2 * MAE + SMAPE"
 
     # test results
     y = torch.normal(0, 1, (10, 20)).abs()
@@ -51,6 +57,108 @@ def test_composite_metric():
     # test quantiles and prediction
     combined_metric.to_prediction(y_pred)
     combined_metric.to_quantiles(y_pred)
+
+
+@pytest.mark.parametrize("first_metric", [MAE(), QuantileLoss([0.1, 0.5, 0.9])])
+def test_composite_metric_rescales_like_first_metric(first_metric):
+    """Test that the first metric defines rescaling, quantiles and conversions."""
+    composite_metric = 0.5 * first_metric + RMSE()
+    encoder = TorchNormalizer().fit(torch.tensor([1.0, 5.0, 9.0]))
+    n_outputs = len(first_metric.quantiles or [0.5])
+    parameters = torch.rand(4, 3, n_outputs)
+    target_scale = torch.tensor([[2.0, 3.0]]).expand(4, -1)
+
+    rescaled, expected = (
+        metric.rescale_parameters(
+            parameters, target_scale=target_scale, encoder=encoder
+        )
+        for metric in (composite_metric, first_metric)
+    )
+
+    torch.testing.assert_close(rescaled, expected)
+    assert not torch.equal(rescaled, parameters)
+    assert composite_metric.quantiles == first_metric.quantiles
+    for convert in ["to_prediction", "to_quantiles"]:
+        torch.testing.assert_close(
+            getattr(composite_metric, convert)(rescaled),
+            getattr(first_metric, convert)(expected),
+        )
+
+
+@pytest.mark.parametrize(
+    "loss, components, output_size",
+    [
+        (MAE() + RMSE(), [(1.0, MAE()), (1.0, RMSE())], 1),
+        (0.5 * SMAPE() + MAE(), [(0.5, SMAPE()), (1.0, MAE())], 1),
+        (MASE() + 2.0 * MAE(), [(1.0, MASE()), (2.0, MAE())], 1),
+        (
+            0.5 * QuantileLoss([0.1, 0.5, 0.9]),
+            [(0.5, QuantileLoss([0.1, 0.5, 0.9]))],
+            3,
+        ),
+    ],
+    ids=["mae_rmse", "weighted", "mase", "quantiles"],
+)
+def test_composite_metric_as_model_loss(loss, components, output_size):
+    """Test training and prediction of a model with a composite metric as loss."""
+    data = pd.DataFrame(
+        {
+            "group": np.repeat(["a", "b"], 12),
+            "time_idx": np.tile(np.arange(12), 2),
+            "value": np.random.default_rng(0).normal(5, 2, size=24),
+        }
+    )
+    dataset = TimeSeriesDataSet(
+        data,
+        time_idx="time_idx",
+        target="value",
+        group_ids=["group"],
+        max_encoder_length=4,
+        max_prediction_length=2,
+        time_varying_unknown_reals=["value"],
+    )
+    dataloader = dataset.to_dataloader(train=False, batch_size=8, num_workers=0)
+    model = TemporalFusionTransformer.from_dataset(
+        dataset,
+        hidden_size=4,
+        attention_head_size=1,
+        hidden_continuous_size=2,
+        loss=loss,
+        logging_metrics=torch.nn.ModuleList([MAE() + RMSE()]),
+    )
+    trainer_kwargs = dict(
+        accelerator="cpu",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+
+    trainer = pl.Trainer(max_epochs=1, limit_train_batches=1, **trainer_kwargs)
+    trainer.fit(model, train_dataloaders=dataloader, val_dataloaders=dataloader)
+    assert torch.isfinite(trainer.callback_metrics["train_loss_epoch"])
+    assert torch.isfinite(trainer.callback_metrics["val_loss"])
+    assert "val_MAE + RMSE" in trainer.callback_metrics
+
+    # loss of a batch has to match the weighted sum of the components
+    model.eval()
+    x, y = next(iter(dataloader))
+    with torch.no_grad():
+        prediction = model(x)["prediction"]
+        kwargs = {key: x[key] for key in ["encoder_target", "encoder_lengths"]}
+        expected = sum(
+            weight * metric(prediction, y, **(kwargs if metric.name == "MASE" else {}))
+            for weight, metric in components
+        )
+        torch.testing.assert_close(loss(prediction, y, **kwargs), expected)
+    assert prediction.shape == (len(y[0]), 2, output_size)
+
+    predicted = model.predict(dataloader, trainer_kwargs=dict(trainer_kwargs))
+    quantiles = model.predict(
+        dataloader, mode="quantiles", trainer_kwargs=dict(trainer_kwargs)
+    )
+    assert predicted.shape == (len(dataset), 2)
+    assert quantiles.shape == (len(dataset), 2, output_size)
 
 
 @pytest.mark.parametrize(
