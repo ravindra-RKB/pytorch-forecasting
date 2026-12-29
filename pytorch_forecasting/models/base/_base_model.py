@@ -2090,8 +2090,12 @@ class BaseModelWithCovariates(BaseModel):
             normalize: if to return normalized averages, i.e. mean or sum of ``y``
             bins: number of bins to calculate
             std: number of standard deviations for standard scaled continuous variables
-            log_scale (str, optional): if to plot in log space. If None, determined based on skew of values.
+            log_scale (bool, optional): if to average in log space. If None, determined based on skew of values,
+                where log space is only used if neither actuals nor predictions are negative.
                 Defaults to None.
+
+        Raises:
+            ValueError: if ``log_scale=True`` and actuals or predictions contain negative values
 
         Returns:
             dictionary that can be used to plot averages with :py:meth:`~plot_prediction_actual_by_variable`
@@ -2109,9 +2113,17 @@ class BaseModelWithCovariates(BaseModel):
         y_pred_flat = y_pred[mask]
 
         # determine in which average in log-space to transform data
+        has_negatives = bool((y_flat < 0).any() or (y_pred_flat < 0).any())
         if log_scale is None:
             skew = torch.mean(((y_flat - torch.mean(y_flat)) / torch.std(y_flat)) ** 3)
-            log_scale = skew > 1.6
+            # the logarithm of negative values is NaN and would lead to empty plots
+            log_scale = bool(skew > 1.6) and not has_negatives
+        elif log_scale and has_negatives:
+            raise ValueError(
+                "log_scale=True requires non-negative values, but the actuals or "
+                "predictions contain negative values. Use log_scale=False or "
+                "log_scale=None instead."
+            )
 
         if log_scale:
             y_flat = torch.log(y_flat + 1e-8)
@@ -2214,7 +2226,8 @@ class BaseModelWithCovariates(BaseModel):
                 :py:meth:`~calculate_prediction_actual_by_variable`
             name (str, optional): name of variable for which to plot actuals vs predictions. Defaults to None which
                 means returning a dictionary of plots for all variables.
-            log_scale (str, optional): if to plot in log space. If None, determined based on skew of values.
+            log_scale (bool, optional): if to plot in log space. If None, determined based on skew of values,
+                where log space is only used if all averages are positive.
                 Defaults to None.
 
         Raises:
@@ -2229,7 +2242,9 @@ class BaseModelWithCovariates(BaseModel):
 
         if name is None:  # run recursion for figures
             figs = {
-                name: self.plot_prediction_actual_by_variable(data, name)
+                name: self.plot_prediction_actual_by_variable(
+                    data, name, log_scale=log_scale
+                )
                 for name in data["support"].keys()
             }
             return figs
@@ -2264,7 +2279,12 @@ class BaseModelWithCovariates(BaseModel):
 
             # determine if to display results in log space
             if log_scale is None:
-                log_scale = scipy.stats.skew(values_actual) > 1.6
+                # a logarithmic axis cannot display values that are not positive
+                log_scale = (
+                    scipy.stats.skew(values_actual) > 1.6
+                    and (values_actual > 0).all()
+                    and (values_prediction > 0).all()
+                )
 
             if log_scale:
                 ax.set_yscale("log")

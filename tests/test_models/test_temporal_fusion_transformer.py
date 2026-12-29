@@ -342,6 +342,124 @@ def test_actual_vs_predicted_plot(model, dataloaders_with_covariates):
     model.plot_prediction_actual_by_variable(averages)
 
 
+@pytest.fixture
+def small_model():
+    """Model with one real and one categorical variable, built without downloads."""
+    data = pd.DataFrame(
+        {
+            "group": np.repeat(["a", "b"], 10),
+            "time_idx": np.tile(np.arange(10), 2),
+            "value": np.arange(20, dtype=float),
+        }
+    )
+    dataset = TimeSeriesDataSet(
+        data,
+        time_idx="time_idx",
+        target="value",
+        group_ids=["group"],
+        max_encoder_length=4,
+        max_prediction_length=2,
+        static_categoricals=["group"],
+        time_varying_known_reals=["time_idx"],
+    )
+    return TemporalFusionTransformer.from_dataset(
+        dataset, hidden_size=4, attention_head_size=1, hidden_continuous_size=2
+    )
+
+
+def _averages_inputs(model, actuals, predictions):
+    """Create one decoder step per sample, ordered by the bin of every variable."""
+    n_samples = len(actuals)
+    n_reals = len(model.hparams.x_reals)
+    n_categoricals = len(model.hparams.x_categoricals)
+    x = {
+        "decoder_lengths": torch.ones(n_samples, dtype=torch.long),
+        "decoder_target": torch.tensor(actuals).unsqueeze(1),
+        "decoder_cont": torch.linspace(-2, 2, n_samples)
+        .reshape(-1, 1, 1)
+        .expand(-1, 1, n_reals),
+        "decoder_cat": torch.zeros(n_samples, 1, n_categoricals, dtype=torch.long),
+    }
+    return x, torch.tensor(predictions).unsqueeze(1)
+
+
+SKEWED = [1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 100.0]
+SKEWED_NEGATIVE = [-1.0] + SKEWED[1:]
+
+
+@pytest.mark.parametrize(
+    "actuals, predictions",
+    [
+        (SKEWED, SKEWED),
+        (SKEWED_NEGATIVE, SKEWED),
+        (SKEWED, SKEWED_NEGATIVE),
+        (SKEWED_NEGATIVE, SKEWED_NEGATIVE),
+    ],
+    ids=["no_negatives", "actuals", "predictions", "both"],
+)
+def test_prediction_actual_by_variable_skewed(small_model, actuals, predictions):
+    """Test that averages of skewed targets are correct with negative values."""
+    x, y_pred = _averages_inputs(small_model, actuals, predictions)
+    averages = small_model.calculate_prediction_actual_by_variable(x, y_pred)
+
+    expected = {"actual": actuals, "prediction": predictions}
+    for name in small_model.hparams.x_reals:
+        observed = averages["support"][name] > 0
+        for kind, values in expected.items():
+            torch.testing.assert_close(
+                averages["average"][kind][name][observed], torch.tensor(values)
+            )
+    for kind in expected:
+        for average in averages["average"][kind].values():
+            assert torch.isfinite(average).all()
+
+
+@pytest.mark.parametrize(
+    "actuals, predictions",
+    [(SKEWED_NEGATIVE, SKEWED), (SKEWED, SKEWED_NEGATIVE)],
+    ids=["actuals", "predictions"],
+)
+def test_prediction_actual_by_variable_log_scale_negative(
+    small_model, actuals, predictions
+):
+    """Test that explicitly requesting log space for negative values raises."""
+    x, y_pred = _averages_inputs(small_model, actuals, predictions)
+    with pytest.raises(ValueError, match="log_scale"):
+        small_model.calculate_prediction_actual_by_variable(x, y_pred, log_scale=True)
+    small_model.calculate_prediction_actual_by_variable(x, y_pred, log_scale=False)
+
+
+@pytest.mark.skipif(
+    not _check_soft_dependencies("matplotlib", severity="none"),
+    reason="skip test if required package matplotlib not installed",
+)
+@pytest.mark.parametrize(
+    "actuals, predictions, log_scale, expected",
+    [
+        (SKEWED, SKEWED, None, "log"),
+        (SKEWED, SKEWED, False, "linear"),
+        (SKEWED_NEGATIVE, SKEWED, None, "linear"),
+        (SKEWED, SKEWED_NEGATIVE, None, "linear"),
+    ],
+)
+def test_prediction_actual_by_variable_plot_scale(
+    small_model, actuals, predictions, log_scale, expected
+):
+    """Test that the plots show all averages on a suitable axis."""
+    from matplotlib import pyplot as plt
+
+    x, y_pred = _averages_inputs(small_model, actuals, predictions)
+    averages = small_model.calculate_prediction_actual_by_variable(x, y_pred)
+    figs = small_model.plot_prediction_actual_by_variable(averages, log_scale=log_scale)
+    for name in small_model.hparams.x_reals:
+        ax = figs[name].axes[0]
+        assert ax.get_yscale() == expected
+        for line, values in zip(ax.lines, [actuals, predictions]):
+            np.testing.assert_allclose(line.get_ydata(), values, rtol=1e-4)
+    for fig in figs.values():
+        plt.close(fig)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
