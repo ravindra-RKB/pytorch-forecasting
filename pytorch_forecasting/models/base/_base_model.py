@@ -826,6 +826,36 @@ class BaseModel(InitialParameterRepresenterMixIn, LightningModule, TupleOutputMi
             **kwargs,
         )
 
+    @staticmethod
+    def _pack_targets(
+        x: dict[str, torch.Tensor],
+        y: tuple[torch.Tensor | list[torch.Tensor], torch.Tensor],
+    ) -> tuple[torch.Tensor | list[torch.Tensor] | rnn.PackedSequence, torch.Tensor]:
+        """
+        Pack targets if decoder lengths differ, so that metrics ignore padded values.
+
+        Args:
+            x (Dict[str, torch.Tensor]): x as passed to the network by the dataloader
+            y (Tuple[torch.Tensor, torch.Tensor]): y as passed to the loss function by the dataloader
+
+        Returns:
+            Tuple[Union[torch.Tensor, rnn.PackedSequence], torch.Tensor]: targets and weights. Targets are a list
+                if there are multiple targets.
+        """  # noqa: E501
+        lengths = x["decoder_lengths"]
+        if (lengths == lengths.max()).all():
+            return y
+
+        def pack(target: torch.Tensor) -> rnn.PackedSequence:
+            return rnn.pack_padded_sequence(
+                target, lengths=lengths.cpu(), batch_first=True, enforce_sorted=False
+            )
+
+        target, weight = y
+        if isinstance(target, list | tuple):
+            return [pack(t) for t in target], weight
+        return pack(target), weight
+
     def step(
         self,
         x: dict[str, torch.Tensor],
@@ -847,31 +877,7 @@ class BaseModel(InitialParameterRepresenterMixIn, LightningModule, TupleOutputMi
                 entry is a dictionary to which additional logging results can be added for consumption in the
                 ``on_epoch_end`` hook and the second entry is the model's output.
         """  # noqa: E501
-        # pack y sequence if different encoder lengths exist
-        if (x["decoder_lengths"] < x["decoder_lengths"].max()).any():
-            if isinstance(y[0], list | tuple):
-                y = (
-                    [
-                        rnn.pack_padded_sequence(
-                            y_part,
-                            lengths=x["decoder_lengths"].cpu(),
-                            batch_first=True,
-                            enforce_sorted=False,
-                        )
-                        for y_part in y[0]
-                    ],
-                    y[1],
-                )
-            else:
-                y = (
-                    rnn.pack_padded_sequence(
-                        y[0],
-                        lengths=x["decoder_lengths"].cpu(),
-                        batch_first=True,
-                        enforce_sorted=False,
-                    ),
-                    y[1],
-                )
+        y = self._pack_targets(x, y)
 
         if self.training and len(self.hparams.monotone_constraints) > 0:
             # calculate gradient with respect to continuous decoder features
@@ -981,6 +987,7 @@ class BaseModel(InitialParameterRepresenterMixIn, LightningModule, TupleOutputMi
         # logging losses - for each target
         if prediction_kwargs is None:
             prediction_kwargs = {}
+        y = self._pack_targets(x, y)
         y_hat_point = self.to_prediction(out, **prediction_kwargs)
         if isinstance(self.loss, MultiLoss):
             y_hat_point_detached = [p.detach() for p in y_hat_point]
